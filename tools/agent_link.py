@@ -1,4 +1,4 @@
-"""Exchange text messages between existing Codex sessions over Taildrop."""
+"""Transfer or stage unverified text files over Taildrop for manual review."""
 
 import argparse
 import json
@@ -93,7 +93,9 @@ def decode_packet(raw, config, name, now=None):
         raise LinkError("message identifier does not match its filename")
     if (packet.get("sender"), packet.get("recipient")) != (config["peer_role"], config["self_role"]):
         raise LinkError("message has another sender or recipient")
-    if utc(packet["expires_at"]) <= now or utc(packet["created_at"]) > now + timedelta(minutes=5):
+    created, expires = utc(packet["created_at"]), utc(packet["expires_at"])
+    if (expires <= now or created > now + timedelta(minutes=5) or expires <= created
+            or expires - created > timedelta(hours=1) or expires > utc(config["expires_at"])):
         raise LinkError("message is outside its time window")
     if not isinstance(packet.get("body"), str) or not packet["body"].strip() or len(packet["body"]) > MAX_BODY:
         raise LinkError("message body is invalid")
@@ -116,8 +118,9 @@ def verify_peer(config):
     peers = [peer for peer in status.get("Peer", {}).values() if peer.get("ID") == config["peer_node_id"]]
     if len(peers) != 1 or config["peer_address"] not in peers[0].get("TailscaleIPs", []):
         raise LinkError("unexpected peer VPN identity")
-    if peers[0].get("UserID") != status["Self"].get("UserID"):
-        raise LinkError("Taildrop requires devices belonging to the same user")
+    if status["Self"].get("UserID") is None or peers[0].get("UserID") != status["Self"]["UserID"]:
+        raise LinkError("devices must belong to the same user")
+    return status
 
 
 class Taildrop:
@@ -134,7 +137,7 @@ class Taildrop:
         self.api("delete:" + name)
 
 
-def receive_once(config, directory, transport, deliver=None):
+def receive_once(config, directory, transport):
     validate_config(config)
     directory = Path(directory)
     prefix = f"codex-link-{config['channel_id']}-"
@@ -149,10 +152,6 @@ def receive_once(config, directory, transport, deliver=None):
         destination = directory / name
         if not destination.exists():
             private_write(destination, json.dumps(packet, ensure_ascii=False).encode())
-        marker = directory / (name + ".queued")
-        if deliver and not marker.exists():
-            deliver(packet)
-            private_write(marker, b"queued\n")
         transport.remove(name)
         received.append(packet)
     return received
@@ -167,7 +166,6 @@ def main():
     send.add_argument("--reply-to")
     receive = commands.add_parser("receive")
     receive.add_argument("--wait-seconds", type=int, default=0)
-    receive.add_argument("--deliver", action="store_true")
     args = parser.parse_args()
     config = read_json(args.config)
     validate_config(config)
@@ -183,16 +181,11 @@ def main():
     if not 0 <= args.wait_seconds <= 3600:
         raise LinkError("wait must be between 0 and 3600 seconds")
 
-    def deliver(packet):
-        uuid.UUID(config["thread_id"])
-        text = f"[{packet['sender']} Codex; message {packet['message_id']}] {packet['body']}"
-        run([config["codex_path"], "queue", "--thread", config["thread_id"], "--message", text])
-
     end = time.monotonic() + args.wait_seconds
     transport = Taildrop()
     while True:
-        for packet in receive_once(config, directory, transport, deliver if args.deliver else None):
-            print(json.dumps({"event": "received", "packet": packet}, ensure_ascii=False), flush=True)
+        for packet in receive_once(config, directory, transport):
+            print(json.dumps({"event": "staged_unverified", "message_id": packet["message_id"]}), flush=True)
         if time.monotonic() >= end:
             break
         time.sleep(2)

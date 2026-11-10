@@ -4,8 +4,6 @@ param(
     [Parameter(Mandatory)][string]$ConfigPath,
     [string]$Body,
     [string]$ReplyTo,
-    [string]$ThreadId,
-    [string]$CodexPath,
     [string]$Inbox,
     [ValidateRange(1,60)][int]$DurationMinutes = 30
 )
@@ -53,20 +51,18 @@ if ($Mode -eq 'Send') {
     return
 }
 
-$null = [guid]::Parse($ThreadId)
-if (-not (Test-Path -LiteralPath $CodexPath -PathType Leaf)) { throw 'Pass the Codex executable used by the existing desktop app' }
 if (-not $Inbox) {
     $folders = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
     $downloads = $folders.'{374DE290-123F-4565-9164-39C4925E467B}'
     $Inbox = if ($downloads) { [Environment]::ExpandEnvironmentVariables($downloads) } else { Join-Path $env:USERPROFILE 'Downloads' }
 }
 if (-not (Test-Path -LiteralPath $Inbox -PathType Container)) { throw 'Inbox folder not found' }
-$received = Join-Path $directory 'received'
+$received = Join-Path $directory 'staged-unverified'
 $null = New-Item -ItemType Directory -Path $received -Force
 $end = [DateTimeOffset]::UtcNow.AddMinutes($DurationMinutes)
 while ([DateTimeOffset]::UtcNow -lt $end -and [DateTimeOffset]::UtcNow -lt [DateTimeOffset]::Parse($config.expires_at)) {
     foreach ($file in Get-ChildItem -LiteralPath $Inbox -Filter ($prefix + '*.json') -File) {
-        $marker = Join-Path $received ($file.Name + '.queued')
+        $marker = Join-Path $received $file.Name
         if (Test-Path -LiteralPath $marker) { continue }
         try {
             if ($file.Length -gt 16384 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid message file' }
@@ -79,11 +75,8 @@ while ([DateTimeOffset]::UtcNow -lt $end -and [DateTimeOffset]::UtcNow -lt [Date
             if ([DateTimeOffset]::Parse($packet.created_at) -gt [DateTimeOffset]::UtcNow.AddMinutes(5)) { throw 'Message is from the future' }
             if ($packet.body -isnot [string] -or [string]::IsNullOrWhiteSpace($packet.body) -or $packet.body.Length -gt 8192) { throw 'Invalid message body' }
             if ($packet.reply_to) { $null = [guid]::Parse($packet.reply_to) }
-            $text = '[development Codex; message ' + $packet.message_id + '] ' + $packet.body
-            & $CodexPath queue --thread $ThreadId --message $text
-            if ($LASTEXITCODE -ne 0) { throw 'Codex rejected queue submission' }
-            [IO.File]::WriteAllText($marker, 'queued', [Text.UTF8Encoding]::new($false))
-            [ordered]@{ event = 'queued'; message_id = $packet.message_id } | ConvertTo-Json -Compress
+            [IO.File]::WriteAllText($marker, ($packet | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
+            [ordered]@{ event = 'staged_unverified'; message_id = $packet.message_id } | ConvertTo-Json -Compress
         }
         catch { Write-Warning ($file.Name + ': ' + $_.Exception.Message) }
     }

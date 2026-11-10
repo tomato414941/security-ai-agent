@@ -47,26 +47,27 @@ class AgentLinkTests(unittest.TestCase):
             self.assertEqual(mailbox.files, {"another-transfer.txt": b"unrelated"})
             self.assertTrue((Path(directory) / filename(self.packet)).is_file())
 
-    def test_queues_a_retried_transfer_once(self):
-        delivered = []
+    def test_stages_a_retried_transfer_in_one_file(self):
         with tempfile.TemporaryDirectory() as directory:
             for _ in range(2):
-                receive_once(self.config, directory, Mailbox({filename(self.packet): self.raw}), delivered.append)
-        self.assertEqual([packet["message_id"] for packet in delivered], [self.packet["message_id"]])
+                receive_once(self.config, directory, Mailbox({filename(self.packet): self.raw}))
+            self.assertEqual(len(list(Path(directory).iterdir())), 1)
+            self.assertEqual(json.loads((Path(directory) / filename(self.packet)).read_text())["body"], self.packet["body"])
 
-    def test_retries_delivery_after_a_queue_failure(self):
+    def test_retries_staging_after_a_read_failure(self):
         mailbox = Mailbox({filename(self.packet): self.raw})
+        original_read = mailbox.read
 
-        def fail(packet):
-            raise LinkError("queue unavailable")
+        def fail_read(_name):
+            raise LinkError("read unavailable")
 
-        delivered = []
+        mailbox.read = fail_read
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(LinkError):
-                receive_once(self.config, directory, mailbox, fail)
+                receive_once(self.config, directory, mailbox)
             self.assertIn(filename(self.packet), mailbox.files)
-            receive_once(self.config, directory, mailbox, delivered.append)
-        self.assertEqual(len(delivered), 1)
+            mailbox.read = original_read
+            self.assertEqual(len(receive_once(self.config, directory, mailbox)), 1)
 
     def test_rejects_a_reply_for_another_channel(self):
         config = dict(self.config, channel_id=str(uuid.uuid4()))
