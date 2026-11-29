@@ -6,7 +6,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Models } from "@earendil-works/pi-ai";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import { createJsonlTraceSink, runAgent, type RunOutcome } from "./harness.js";
-import { LOCAL_PROBES } from "./probes.js";
+import { READ_ONLY_PROBES } from "./probes.js";
 import { createProbeTool, createReadFileTool } from "./tools.js";
 
 export const DEFAULT_MODEL = "anthropic/claude-opus-5-5";
@@ -119,7 +119,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     prompt: promptWords.join(" ") || DEFAULT_PROMPT,
     model,
     streamFn: (streamModel, context, options) => models.streamSimple(streamModel, context, options),
-    tools: [createProbeTool(LOCAL_PROBES), createReadFileTool()],
+    tools: [createProbeTool(READ_ONLY_PROBES), createReadFileTool()],
     thinkingLevel: thinking,
     ...(maxTurns === undefined ? {} : { maxTurns }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),

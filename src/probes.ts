@@ -25,7 +25,7 @@ const SECRET_LIKE_NAMES = ["*.env", ".env*", "*.pem", "*.key", "id_*", "*credent
   (name, index) => (index === 0 ? ["-name", name] : ["-o", "-name", name]),
 );
 
-export const LOCAL_PROBES: readonly Probe[] = [
+export const READ_ONLY_PROBES: readonly Probe[] = [
   { name: "os_release", description: "Distribution and version.", argv: ["cat", "/etc/os-release"] },
   { name: "kernel", description: "Running kernel.", argv: ["uname", "-srvm"] },
   { name: "uptime", description: "Uptime and load.", argv: ["uptime"] },
