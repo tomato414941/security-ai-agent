@@ -4,7 +4,14 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { READ_ONLY_PROBES, runProbe, type Probe } from "../src/probes.js";
+import { createProbeTool } from "../src/tools.js";
 import { isGoneWithin, makeTempDir } from "./helpers.js";
+
+test("the probe tool hides secret values in probe output", async () => {
+  const probe: Probe = { name: "env_line", description: "Prints a line with a key.", argv: ["echo", "0 3 * * * API_KEY=fake-key /usr/bin/sync"] };
+  const result = await createProbeTool([probe]).execute("call", { name: "env_line" });
+  assert.deepEqual(result.content, [{ type: "text", text: "[exit code: 0]\n0 3 * * * API_KEY=[redacted] /usr/bin/sync\n" }]);
+});
 
 test("a probe that outlives its timeout is killed together with its children", async (t) => {
   const pidFile = join(await makeTempDir(t), "pids");

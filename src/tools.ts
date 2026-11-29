@@ -3,6 +3,7 @@ import { basename, isAbsolute } from "node:path";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { int, obj, oneOf, opt, str, type Static } from "@earendil-works/pi-schema";
 import { runProbe, type Probe } from "./probes.js";
+import { redactSecrets } from "./redact.js";
 
 export const FindingSchema = obj({
   severity: oneOf(["info", "low", "medium", "high", "critical"], { description: "How serious the issue is." }),
@@ -38,7 +39,7 @@ export function createProbeTool(probes: readonly Probe[], options: { timeoutMs?:
         ...(output.truncated ? ["output was truncated"] : []),
       ];
       const body = [`[${notes.join("; ")}]`, output.stdout, output.stderr ? `[stderr]\n${output.stderr}` : ""];
-      return text(body.filter(Boolean).join("\n"), output.timedOut || output.exitCode === null);
+      return text(redactSecrets(body.filter(Boolean).join("\n")), output.timedOut || output.exitCode === null);
     },
   };
   return tool;
