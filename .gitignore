@@ -4,4 +4,3 @@ dist/
 .env
 .env.*
 *.local.json
-__pycache__/

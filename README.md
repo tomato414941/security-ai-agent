@@ -8,12 +8,18 @@ An AI agent that protects our own machines. It watches files, programs and netwo
 - **Scope:** the user decides which machines are in scope. Watch, defend and attack only those machines.
 - Never run heavy work on the machine you run on.
 
-## Run the demo
+## Run the agent
 
-Use Python 3.11 or later and a signed-in Claude Code CLI on your `PATH`.
+The agent is a [Pi](https://github.com/earendil-works/pi) agent loop that inspects the machine it runs on. It can only read: it runs fixed inspection commands (some through `sudo -n`), reads text files except ones that may hold credentials, and records findings. What it reads is sent to the model provider.
+
+Use Node.js 22 or later and pnpm.
 
 ```sh
-python3 -m security_ai_agent demo
+pnpm install
+pnpm run build
+ANTHROPIC_API_KEY=... node dist/cli.js run --trace trace.jsonl
 ```
 
-Claude investigates a sample alert about a change to a file's permissions. The command prints each observation Claude requests, followed by its report. The demo uses synthetic data.
+The default model is `anthropic/claude-opus-5-5`; choose another with `--model provider/model-id`. The command streams the agent's reply, then prints the outcome, the findings and the token cost. `node dist/cli.js --help` lists the options.
+
+Run the tests with `pnpm test`.
