@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseStep } from "@earendil-works/pi-ai";
 import { runCli } from "../src/cli.js";
-import { createJsonlTraceSink, runAgent, type TraceRecord } from "../src/harness.js";
+import { openJsonlTraceSink, runAgent, type TraceRecord } from "../src/harness.js";
 import type { Probe } from "../src/probes.js";
 import { createProbeTool, createReadFileTool } from "../src/tools.js";
 import { makeTempDir } from "./helpers.js";
@@ -162,9 +161,8 @@ test("refuses to read files that may hold credentials and reads other files by l
   assert.ok(reads[1]?.kind === "tool_end" && !reads[1].isError && reads[1].output === "b");
 });
 
-test("the CLI writes a JSONL trace and exits with the outcome's code", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "security-ai-agent-"));
-  const tracePath = join(dir, "trace.jsonl");
+test("the CLI writes a JSONL trace and exits with the outcome's code", async (t) => {
+  const tracePath = join(await makeTempDir(t), "trace.jsonl");
   const { models, spec } = setup([fauxAssistantMessage("Nothing to report.")]);
   let out = "";
   const code = await runCli(["run", "--model", spec, "--trace", tracePath, "--json", "check"], {
@@ -188,11 +186,34 @@ test("the CLI rejects an unknown model and a malformed flag", async () => {
   assert.match(err, /--max-turns must be a positive integer/);
 });
 
-test("the JSONL sink appends records in order", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "security-ai-agent-"));
-  const sink = createJsonlTraceSink(join(dir, "nested", "t.jsonl"));
-  for (let turn = 1; turn <= 3; turn += 1) sink({ ts: "t", runId: "r", kind: "turn_end", turn, stopReason: "stop", text: "" });
-  await sink.flush();
-  const turns = (await readFile(join(dir, "nested", "t.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line).turn);
+test("the CLI exits 1 without calling the model when the trace file cannot be opened", async (t) => {
+  const dir = await makeTempDir(t);
+  await writeFile(join(dir, "not-a-directory"), "");
+  const { faux, models, spec } = setup([fauxAssistantMessage("Nothing to report.")]);
+  let err = "";
+  const code = await runCli(["run", "--model", spec, "--trace", join(dir, "not-a-directory", "trace.jsonl"), "check"], {
+    stdout: () => {},
+    stderr: (text) => (err += text),
+    models,
+  });
+  assert.equal(code, 1);
+  assert.match(err, /^Cannot open the trace file: /);
+  assert.equal(faux.state.callCount, 0);
+});
+
+test("the JSONL sink creates a private file and appends records in order", async (t) => {
+  const path = join(await makeTempDir(t), "nested", "t.jsonl");
+  const sink = await openJsonlTraceSink(path);
+  for (let turn = 1; turn <= 3; turn += 1) sink.write({ ts: "t", runId: "r", kind: "turn_end", turn, stopReason: "stop", text: "" });
+  await sink.close();
+  const turns = (await readFile(path, "utf8")).trim().split("\n").map((line) => JSON.parse(line).turn);
   assert.deepEqual(turns, [1, 2, 3]);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+});
+
+test("the JSONL sink reports a failed write when it is closed", async () => {
+  const sink = await openJsonlTraceSink("/dev/full");
+  sink.write({ ts: "t", runId: "r", kind: "turn_end", turn: 1, stopReason: "stop", text: "" });
+  sink.write({ ts: "t", runId: "r", kind: "turn_end", turn: 2, stopReason: "stop", text: "" });
+  await assert.rejects(sink.close(), { code: "ENOSPC" });
 });

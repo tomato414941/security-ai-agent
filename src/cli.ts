@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Models } from "@earendil-works/pi-ai";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
-import { createJsonlTraceSink, runAgent, type RunOutcome } from "./harness.js";
+import { openJsonlTraceSink, runAgent, type JsonlTraceSink, type RunOutcome } from "./harness.js";
 import { READ_ONLY_PROBES } from "./probes.js";
 import { createProbeTool, createReadFileTool } from "./tools.js";
 
@@ -47,6 +47,10 @@ function positiveInteger(value: string | undefined, flag: string): number | unde
   return parsed;
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function isThinkingLevel(value: string): value is ThinkingLevel {
   return THINKING_LEVELS.some((level) => level === value);
 }
@@ -68,7 +72,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       },
     });
   } catch (error) {
-    io.stderr(`${error instanceof Error ? error.message : String(error)}\n\n${USAGE}\n`);
+    io.stderr(`${errorMessage(error)}\n\n${USAGE}\n`);
     return 1;
   }
   const { values, positionals } = parsed;
@@ -88,7 +92,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     maxTurns = positiveInteger(values["max-turns"], "--max-turns");
     timeoutMs = positiveInteger(values["timeout-ms"], "--timeout-ms");
   } catch (error) {
-    io.stderr(`${error instanceof Error ? error.message : String(error)}\n`);
+    io.stderr(`${errorMessage(error)}\n`);
     return 1;
   }
   const thinking = values.thinking ?? "medium";
@@ -114,7 +118,15 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     return 1;
   }
 
-  const trace = values.trace ? createJsonlTraceSink(values.trace) : undefined;
+  let trace: JsonlTraceSink | undefined;
+  if (values.trace !== undefined) {
+    try {
+      trace = await openJsonlTraceSink(values.trace);
+    } catch (error) {
+      io.stderr(`Cannot open the trace file: ${errorMessage(error)}\n`);
+      return 1;
+    }
+  }
   const result = await runAgent({
     prompt: promptWords.join(" ") || DEFAULT_PROMPT,
     model,
@@ -124,10 +136,15 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     ...(maxTurns === undefined ? {} : { maxTurns }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
     ...(io.signal ? { signal: io.signal } : {}),
-    ...(trace ? { trace } : {}),
+    ...(trace ? { trace: trace.write } : {}),
     ...(values.json ? {} : { onText: io.stdout }),
   });
-  await trace?.flush();
+  let traceError: string | undefined;
+  try {
+    await trace?.close();
+  } catch (error) {
+    traceError = errorMessage(error);
+  }
 
   if (values.json) {
     io.stdout(`${JSON.stringify(result, null, 2)}\n`);
@@ -140,6 +157,10 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       ...(result.outcome.kind === "error" ? [`error: ${result.outcome.message}`] : []),
     ];
     io.stdout(`${lines.join("\n")}\n`);
+  }
+  if (traceError !== undefined) {
+    io.stderr(`Writing the trace file failed, so the trace is incomplete: ${traceError}\n`);
+    return 1;
   }
   return EXIT_CODES[result.outcome.kind];
 }

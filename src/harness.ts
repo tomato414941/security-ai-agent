@@ -1,4 +1,4 @@
-import { appendFile, mkdir } from "node:fs/promises";
+import { mkdir, open } from "node:fs/promises";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { Agent, type AgentEvent, type AgentTool, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
@@ -61,12 +61,34 @@ export interface RunAgentOptions {
   readonly onText?: (delta: string) => void;
 }
 
-export function createJsonlTraceSink(filePath: string): TraceSink & { flush: () => Promise<void> } {
-  let pending: Promise<void> = mkdir(dirname(filePath), { recursive: true }).then(() => undefined);
-  const sink = (record: TraceRecord) => {
-    pending = pending.then(() => appendFile(filePath, `${JSON.stringify(record)}\n`, { mode: 0o600 }));
+export interface JsonlTraceSink {
+  readonly write: TraceSink;
+  readonly close: () => Promise<void>;
+}
+
+export async function openJsonlTraceSink(filePath: string): Promise<JsonlTraceSink> {
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+  const handle = await open(filePath, "a", 0o600);
+  let pending: Promise<void> = Promise.resolve();
+  let firstWriteError: Error | undefined;
+  return {
+    write: (record) => {
+      const line = `${JSON.stringify(record)}\n`;
+      pending = pending.then(async () => {
+        if (firstWriteError) return;
+        try {
+          await handle.appendFile(line);
+        } catch (error) {
+          firstWriteError = error instanceof Error ? error : new Error(String(error));
+        }
+      });
+    },
+    close: async () => {
+      await pending;
+      await handle.close();
+      if (firstWriteError) throw firstWriteError;
+    },
   };
-  return Object.assign(sink, { flush: () => pending });
 }
 
 function textOf(message: AssistantMessage): string {
