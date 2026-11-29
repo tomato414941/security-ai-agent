@@ -10,16 +10,16 @@ An AI agent that protects our own machines. It watches files, programs and netwo
 
 ## Run the agent
 
-The agent is a [Pi](https://github.com/earendil-works/pi) agent loop that inspects the machine it runs on. It can only read: it runs fixed inspection commands (some through `sudo -n`), reads text files except ones that may hold credentials, and records findings. What it reads is sent to the model provider.
+The agent is a [Pi](https://github.com/earendil-works/pi) agent loop that inspects the machine it runs on. It only reads. It runs fixed inspection commands, some of them through `sudo -n`. It reads text files, except files that may hold credentials. It records what it finds. The agent sends everything it reads to the model provider.
 
 Use Node.js 22 or later and pnpm.
 
 ```sh
 pnpm install
 pnpm run build
-ANTHROPIC_API_KEY=... node dist/cli.js run --trace trace.jsonl
+ANTHROPIC_API_KEY=... node dist/cli.js run --trace ~/.local/state/security-ai-agent/trace.jsonl
 ```
 
-The default model is `anthropic/claude-opus-5-5`; choose another with `--model provider/model-id`. The command streams the agent's reply, then prints the outcome, the findings and the token cost. `node dist/cli.js --help` lists the options.
+The default model is `anthropic/claude-opus-5-5`. To use another model, pass `--model provider/model-id`. The command streams the agent's reply. It then prints the outcome, the findings, and the token cost. Run `node dist/cli.js --help` to list the options. The trace holds everything the agent read, so keep it outside the repository.
 
 Run the tests with `pnpm test`.

@@ -44,7 +44,6 @@ export function createProbeTool(probes: readonly Probe[], options: { timeoutMs?:
   return tool;
 }
 
-// Files whose contents are credentials. The agent sends what it reads to the model provider.
 const SECRET_FILE = /(^id_[^.]*$|\.pem$|\.key$|^\.env|\.env$|credential|secret|token|^shadow-?$|^gshadow-?$|^auth\.json$|^identity\.json$)/i;
 
 export function createReadFileTool(options: { maxBytes?: number } = {}) {

@@ -25,7 +25,6 @@ const SECRET_LIKE_NAMES = ["*.env", ".env*", "*.pem", "*.key", "id_*", "*credent
   (name, index) => (index === 0 ? ["-name", name] : ["-o", "-name", name]),
 );
 
-// Every probe only reads state. Commands that take a "list only" flag pass it explicitly.
 export const LOCAL_PROBES: readonly Probe[] = [
   { name: "os_release", description: "Distribution and version.", argv: ["cat", "/etc/os-release"] },
   { name: "kernel", description: "Running kernel.", argv: ["uname", "-srvm"] },
@@ -148,9 +147,7 @@ export function runProbe(probe: Probe, options: RunProbeOptions = {}): Promise<P
       if (child.pid === undefined) return;
       try {
         process.kill(-child.pid, "SIGKILL");
-      } catch {
-        // The process group has already exited.
-      }
+      } catch {}
     };
     const timer = setTimeout(() => {
       timedOut = true;
