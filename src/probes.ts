@@ -21,6 +21,9 @@ export interface RunProbeOptions {
   readonly signal?: AbortSignal;
 }
 
+export const AUTHORIZED_KEY_BLOB_MASK =
+  String.raw`s#^([[:space:]]*(([^[:space:]"]|"([^"\\]|\\.)*")+[[:space:]]+)?(sk-)?(ssh|ecdsa)-[^[:space:]]+[[:space:]]+)[A-Za-z0-9+/]+=*#\1<key>#`;
+
 const SECRET_LIKE_NAMES = ["*.env", ".env*", "*.pem", "*.key", "id_*", "*credentials*"].flatMap(
   (name, index) => (index === 0 ? ["-name", name] : ["-o", "-name", name]),
 );
@@ -44,8 +47,8 @@ export const READ_ONLY_PROBES: readonly Probe[] = [
   { name: "processes", description: "Processes (user, pid, parent, command name; no arguments).", argv: ["ps", "-eo", "user,pid,ppid,comm", "--sort=user"] },
   {
     name: "containers",
-    description: "Docker containers and published ports.",
-    argv: ["docker", "ps", "--all", "--no-trunc", "--format", "{{json .}}"],
+    description: "Docker containers: name, image, status and published ports (tab-separated).",
+    argv: ["docker", "ps", "--all", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"],
     root: true,
   },
   { name: "tailscale_status", description: "Tailscale peers.", argv: ["tailscale", "status"] },
@@ -56,8 +59,8 @@ export const READ_ONLY_PROBES: readonly Probe[] = [
   { name: "failed_logins", description: "Recent failed logins.", argv: ["lastb", "-n", "30", "-w", "-F"], root: true },
   {
     name: "ssh_journal",
-    description: "SSH server log for the last 7 days.",
-    argv: ["journalctl", "-u", "ssh", "--since", "-7d", "-n", "2000", "--no-pager", "-q", "-o", "short-iso"],
+    description: "SSH server log for the last 7 days, newest first.",
+    argv: ["journalctl", "-u", "ssh", "--since", "-7d", "-n", "2000", "-r", "--no-pager", "-q", "-o", "short-iso"],
     root: true,
   },
   { name: "sshd_effective_config", description: "Effective SSH server configuration.", argv: ["sshd", "-T"], root: true },
@@ -80,10 +83,9 @@ export const READ_ONLY_PROBES: readonly Probe[] = [
   },
   {
     name: "authorized_key_options",
-    description: "Options and comments of each authorized key (no key material).",
+    description: "Each authorized_keys file name followed by its lines, with the key itself shown as <key>.",
     argv: ["find", "/root/.ssh", "/home", "-maxdepth", "3", "-type", "f", "-name", "authorized_keys", "-exec",
-      "awk", "!/^(#|$)/ { for (i = 1; i <= NF; i++) if ($i ~ /^(ssh-|ecdsa-|sk-)/) " +
-      "{ print FILENAME \": options=[\" (i > 1 ? $1 : \"\") \"] comment=\" $(i + 2); break } }", "{}", "+"],
+      "sed", "-s", "-E", "-e", "1F", "-e", AUTHORIZED_KEY_BLOB_MASK, "{}", "+"],
     root: true,
   },
   {

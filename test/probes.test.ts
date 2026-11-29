@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { runProbe, type Probe } from "../src/probes.js";
+import { READ_ONLY_PROBES, runProbe, type Probe } from "../src/probes.js";
 import { isGoneWithin, makeTempDir } from "./helpers.js";
 
 test("a probe that outlives its timeout is killed together with its children", async (t) => {
@@ -36,4 +37,33 @@ test("a probe resolves as timed out even when an escaped process keeps its outpu
 
   assert.equal(output.timedOut, true);
   assert.ok(elapsed >= 7000 && elapsed < 9000, `resolved after ${elapsed} ms`);
+});
+
+test("the authorized key options probe keeps options and comments and hides each key", async (t) => {
+  const file = join(await makeTempDir(t), "authorized_keys");
+  await writeFile(
+    file,
+    [
+      'command="/usr/bin/rrsync -ro /srv",restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeEd25519KeyForTests0123456789abcdef me@host',
+      "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQFakeRsaKey+/forTests== work laptop key",
+      'from="192.0.2.0/24",command="echo \\"ssh-rsa AAAA\\"" ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYFake= ops',
+      "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tFake yubikey",
+      "",
+    ].join("\n"),
+  );
+  const probe = READ_ONLY_PROBES.find((candidate) => candidate.name === "authorized_key_options");
+  assert.ok(probe);
+  const [command, ...args] = probe.argv.slice(probe.argv.indexOf("-exec") + 1, probe.argv.indexOf("{}"));
+  assert.equal(command, "sed");
+
+  const output = execFileSync(command, [...args, file], { encoding: "utf8" });
+
+  assert.deepEqual(output.split("\n"), [
+    file,
+    'command="/usr/bin/rrsync -ro /srv",restrict ssh-ed25519 <key> me@host',
+    "ssh-rsa <key> work laptop key",
+    'from="192.0.2.0/24",command="echo \\"ssh-rsa AAAA\\"" ecdsa-sha2-nistp256 <key> ops',
+    "sk-ssh-ed25519@openssh.com <key> yubikey",
+    "",
+  ]);
 });
