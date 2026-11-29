@@ -1,5 +1,6 @@
-import { readFile } from "node:fs/promises";
-import { basename, isAbsolute } from "node:path";
+import { constants } from "node:fs";
+import { open, realpath, stat } from "node:fs/promises";
+import { basename, isAbsolute, sep } from "node:path";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { int, obj, oneOf, opt, str, type Static } from "@earendil-works/pi-schema";
 import { runProbe, type Probe } from "./probes.js";
@@ -45,38 +46,117 @@ export function createProbeTool(probes: readonly Probe[], options: { timeoutMs?:
   return tool;
 }
 
-const SECRET_FILE = /(^id_[^.]*$|\.pem$|\.key$|^\.env|\.env$|credential|secret|token|^shadow-?$|^gshadow-?$|^auth\.json$|^identity\.json$)/i;
+export const DEFAULT_READABLE_ROOTS: readonly string[] = ["/etc", "/usr/lib/systemd"];
+export const READ_LIMIT_BYTES = 256 * 1024;
+const READ_LIMIT_TEXT = `${READ_LIMIT_BYTES / 1024} KiB`;
 
-export function createReadFileTool(options: { maxBytes?: number } = {}) {
-  const { maxBytes = 16_384 } = options;
+const CREDENTIAL_FILE_NAME_PATTERNS: readonly RegExp[] = [
+  /^id_(?!.*\.pub$)/i,
+  /\.(?:pem|key|p12|pfx|ppk)$/i,
+  /^\.env(?:\.|$)/i,
+  /\.env$/i,
+  /^\.netrc$/i,
+  /^\.pgpass$/i,
+  /htpasswd/i,
+  /^g?shadow-?$/i,
+  /credential|secret|token/i,
+  /^(?:auth|identity)\.json$/i,
+];
+
+export function isCredentialFileName(name: string): boolean {
+  return CREDENTIAL_FILE_NAME_PATTERNS.some((pattern) => pattern.test(name));
+}
+
+function pathSegments(path: string): string[] {
+  return path.split(sep).filter(Boolean);
+}
+
+function isInsideDirectory(path: string, directory: string): boolean {
+  const inner = pathSegments(path);
+  const outer = pathSegments(directory);
+  return outer.length <= inner.length && outer.every((segment, index) => segment === inner[index]);
+}
+
+async function isInsideAnyRoot(path: string, roots: readonly string[]): Promise<boolean> {
+  const resolvedRoots = await Promise.all(roots.map((root) => realpath(root).catch(() => undefined)));
+  return resolvedRoots.some((root) => root !== undefined && isInsideDirectory(path, root));
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+interface FileHead {
+  readonly bytes: Buffer;
+  readonly cut: boolean;
+}
+
+async function readRegularFileHead(path: string, limit: number): Promise<FileHead | undefined> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    if (!(await handle.stat()).isFile()) return undefined;
+    const buffer = Buffer.alloc(limit + 1);
+    let filled = 0;
+    while (filled < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, filled);
+      if (bytesRead === 0) break;
+      filled += bytesRead;
+    }
+    return { bytes: buffer.subarray(0, Math.min(filled, limit)), cut: filled > limit };
+  } finally {
+    await handle.close();
+  }
+}
+
+export interface ReadFileToolOptions {
+  readonly roots?: readonly string[];
+  readonly maxBytes?: number;
+}
+
+export function createReadFileTool(options: ReadFileToolOptions = {}) {
+  const { roots = DEFAULT_READABLE_ROOTS, maxBytes = 16_384 } = options;
+  const rootList = roots.join(" or ");
   const parameters = obj({
-    path: str({ description: "Absolute path of a text file to read.", minLength: 1 }),
+    path: str({ description: `Absolute path of a text file under ${rootList}.`, minLength: 1 }),
     startLine: opt(int({ description: "First line to return, starting at 1.", minimum: 1 })),
     maxLines: opt(int({ description: "Number of lines to return.", minimum: 1, maximum: 500 })),
   });
+  const notRegularFile = text("Only regular files are read.", true);
   const tool: AgentTool<typeof parameters, undefined> = {
     name: "read_file",
     label: "Read file",
     description:
-      "Read a text file on this machine, such as a configuration file or unit file. " +
-      "Files that hold credentials (private keys, .env files, tokens) are refused.",
+      `Read a text file under ${rootList} on this machine, such as a configuration file or unit file. ` +
+      "A symbolic link is read only when its target is under one of them too. " +
+      `Only the first ${READ_LIMIT_TEXT} of a file are read. ` +
+      "Files that may hold credentials (private keys, .env files, tokens) are refused, and secret values are shown as [redacted].",
     parameters,
     execute: async (_toolCallId, params) => {
       if (!isAbsolute(params.path)) return text("The path must be absolute.", true);
-      if (SECRET_FILE.test(basename(params.path))) return text("This file may hold credentials and is not read.", true);
-      let content: string;
+      let resolved: string;
       try {
-        content = await readFile(params.path, "utf8");
+        resolved = await realpath(params.path);
       } catch (error) {
-        return text(`Cannot read the file: ${error instanceof Error ? error.message : String(error)}`, true);
+        return text(`Cannot read the file: ${errorMessage(error)}`, true);
       }
+      if (!(await isInsideAnyRoot(resolved, roots))) return text(`Only files under ${rootList} are read.`, true);
+      if (isCredentialFileName(basename(resolved))) return text("This file may hold credentials and is not read.", true);
+      let head: FileHead | undefined;
+      try {
+        if (!(await stat(resolved)).isFile()) return notRegularFile;
+        head = await readRegularFileHead(resolved, READ_LIMIT_BYTES);
+      } catch (error) {
+        return text(`Cannot read the file: ${errorMessage(error)}`, true);
+      }
+      if (head === undefined) return notRegularFile;
       const start = (params.startLine ?? 1) - 1;
-      const lines = content.split("\n").slice(start, start + (params.maxLines ?? 500));
-      const selected = lines.join("\n");
-      const bytes = Buffer.from(selected, "utf8");
-      return bytes.length > maxBytes
-        ? text(`${bytes.subarray(0, maxBytes).toString("utf8")}\n[output was truncated]`)
-        : text(selected);
+      const lines = redactSecrets(head.bytes.toString("utf8")).split("\n").slice(start, start + (params.maxLines ?? 500));
+      const selected = Buffer.from(lines.join("\n"), "utf8");
+      const notes = [
+        ...(selected.length > maxBytes ? ["[output was truncated]"] : []),
+        ...(head.cut ? [`[the file is larger than ${READ_LIMIT_TEXT}; only its first ${READ_LIMIT_TEXT} were read]`] : []),
+      ];
+      return text([selected.subarray(0, maxBytes).toString("utf8"), ...notes].join("\n"));
     },
   };
   return tool;

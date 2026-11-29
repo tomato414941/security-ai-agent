@@ -8,6 +8,7 @@ import { runCli } from "../src/cli.js";
 import { createJsonlTraceSink, runAgent, type TraceRecord } from "../src/harness.js";
 import type { Probe } from "../src/probes.js";
 import { createProbeTool, createReadFileTool } from "../src/tools.js";
+import { makeTempDir } from "./helpers.js";
 
 const ECHO_PROBE: Probe = { name: "echo_test", description: "Prints a fixed line.", argv: ["echo", "PermitRootLogin yes"] };
 
@@ -87,8 +88,8 @@ test("aborts a slow probe when the run times out", async () => {
   assert.ok(Date.now() - started < 3000);
 });
 
-test("refuses to read files that may hold credentials and reads other files by line range", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "security-ai-agent-"));
+test("refuses to read files that may hold credentials and reads other files by line range", async (t) => {
+  const dir = await makeTempDir(t);
   await writeFile(join(dir, "id_ed25519"), "PRIVATE");
   await writeFile(join(dir, "sshd.conf"), "a\nb\nc\n");
   const { model, streamFn } = setup([
@@ -97,7 +98,7 @@ test("refuses to read files that may hold credentials and reads other files by l
     fauxAssistantMessage("ok"),
   ]);
   const records: TraceRecord[] = [];
-  await runAgent({ prompt: "read", model, streamFn, tools: [createReadFileTool()], trace: (record) => records.push(record) });
+  await runAgent({ prompt: "read", model, streamFn, tools: [createReadFileTool({ roots: [dir] })], trace: (record) => records.push(record) });
   const reads = records.filter((record) => record.kind === "tool_end");
   assert.ok(reads[0]?.kind === "tool_end" && reads[0].isError && !reads[0].output.includes("PRIVATE"));
   assert.ok(reads[1]?.kind === "tool_end" && !reads[1].isError && reads[1].output === "b");
