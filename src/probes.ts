@@ -119,10 +119,33 @@ export const READ_ONLY_PROBES: readonly Probe[] = [
 ];
 
 const PROBE_ENV = { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL: "C" };
+const ROOT_KILL_AFTER_SECONDS = 5;
+const UNRESPONSIVE_PROBE_GRACE_MS = 7_000;
+
+function commandLine(probe: Probe, timeoutMs: number): readonly [string, ...string[]] {
+  if (!probe.root) return probe.argv;
+  const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+  return ["sudo", "-n", "--", "timeout", `--kill-after=${ROOT_KILL_AFTER_SECONDS}s`, `${seconds}s`, ...probe.argv];
+}
+
+function isNoSuchProcess(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "ESRCH";
+}
+
+function killProcessGroup(pid: number): void {
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch (error) {
+    if (!isNoSuchProcess(error)) throw error;
+  }
+}
 
 export function runProbe(probe: Probe, options: RunProbeOptions = {}): Promise<ProbeOutput> {
   const { timeoutMs = 30_000, maxBytes = 16_384, signal } = options;
-  const [command, ...args]: readonly [string, ...string[]] = probe.root ? ["sudo", "-n", "--", ...probe.argv] : probe.argv;
+  if (signal?.aborted) {
+    return Promise.resolve({ exitCode: null, stdout: "", stderr: "the run was aborted before the probe started", truncated: false, timedOut: false });
+  }
+  const [command, ...args] = commandLine(probe, timeoutMs);
   return new Promise((resolve) => {
     const child = spawn(command, args, { env: PROBE_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     const chunks: Record<"stdout" | "stderr", Buffer[]> = { stdout: [], stderr: [] };
@@ -143,22 +166,31 @@ export function runProbe(probe: Probe, options: RunProbeOptions = {}): Promise<P
     };
     child.stdout.on("data", collect("stdout"));
     child.stderr.on("data", collect("stderr"));
-    const kill = () => {
-      if (child.pid === undefined) return;
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch {}
+    const killUnprivilegedGroup = () => {
+      if (!probe.root && child.pid !== undefined) killProcessGroup(child.pid);
+    };
+    const abandon = () => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+      finish(null);
     };
     const timer = setTimeout(() => {
       timedOut = true;
-      kill();
+      killUnprivilegedGroup();
     }, timeoutMs);
-    signal?.addEventListener("abort", kill, { once: true });
+    const backstop = setTimeout(() => {
+      timedOut = true;
+      abandon();
+    }, timeoutMs + UNRESPONSIVE_PROBE_GRACE_MS);
+    const onAbort = () => (probe.root ? abandon() : killUnprivilegedGroup());
+    signal?.addEventListener("abort", onAbort, { once: true });
     const finish = (exitCode: number | null, error?: Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      signal?.removeEventListener("abort", kill);
+      clearTimeout(backstop);
+      signal?.removeEventListener("abort", onAbort);
       resolve({
         exitCode,
         stdout: Buffer.concat(chunks.stdout).toString("utf8"),
