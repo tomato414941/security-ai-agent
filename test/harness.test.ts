@@ -176,14 +176,56 @@ test("the CLI writes a JSONL trace and exits with the outcome's code", async (t)
   assert.deepEqual(kinds, ["run_start", "turn_end", "run_end"]);
 });
 
-test("the CLI rejects an unknown model and a malformed flag", async () => {
-  const { models } = setup([]);
+test("the CLI rejects an unknown model and out-of-range limits without calling the model", async () => {
+  const { faux, models, spec } = setup([fauxAssistantMessage("Nothing to report.")]);
   let err = "";
   const io = { stdout: () => {}, stderr: (text: string) => (err += text), models };
   assert.equal(await runCli(["run", "--model", "nobody/none"], io), 1);
   assert.match(err, /Unknown model/);
-  assert.equal(await runCli(["run", "--max-turns", "0"], io), 1);
-  assert.match(err, /--max-turns must be a positive integer/);
+  assert.equal(await runCli(["run", "--model", spec, "--max-turns", "0"], io), 1);
+  assert.match(err, /--max-turns must be an integer from 1 to 200/);
+  assert.equal(await runCli(["run", "--model", spec, "--max-turns", "201"], io), 1);
+  assert.equal(await runCli(["run", "--model", spec, "--timeout-ms", "3600001"], io), 1);
+  assert.match(err, /--timeout-ms must be an integer from 1 to 3600000/);
+  assert.equal(await runCli(["run", "--model", spec, "--timeout-ms", String(2 ** 31)], io), 1);
+  assert.equal(faux.state.callCount, 0);
+});
+
+function untilAborted(signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal === undefined || signal.aborted) return resolve();
+    signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+}
+
+test("the CLI exits 2 when the run stops at the turn limit", async () => {
+  const { models, spec } = setup([fauxAssistantMessage(fauxToolCall("report_finding", FINDING))]);
+  const code = await runCli(["run", "--model", spec, "--max-turns", "1", "check"], { stdout: () => {}, stderr: () => {}, models });
+  assert.equal(code, 2);
+});
+
+test("the CLI exits 3 when the run hits its time limit", async () => {
+  const { models, spec } = setup([
+    async (_context, options) => {
+      await untilAborted(options?.signal);
+      return fauxAssistantMessage("too late");
+    },
+  ]);
+  const code = await runCli(["run", "--model", spec, "--timeout-ms", "200", "check"], { stdout: () => {}, stderr: () => {}, models });
+  assert.equal(code, 3);
+});
+
+test("the CLI exits 130 when it is interrupted", async () => {
+  const controller = new AbortController();
+  const { models, spec } = setup([
+    async (_context, options) => {
+      controller.abort();
+      await untilAborted(options?.signal);
+      return fauxAssistantMessage("too late");
+    },
+  ]);
+  const code = await runCli(["run", "--model", spec, "check"], { stdout: () => {}, stderr: () => {}, models, signal: controller.signal });
+  assert.equal(code, 130);
 });
 
 test("the CLI exits 1 without calling the model when the trace file cannot be opened", async (t) => {

@@ -15,6 +15,8 @@ export const DEFAULT_PROMPT =
   "whether security updates are applied, and anything that looks out of place. Report each confirmed issue.";
 
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const satisfies readonly ThinkingLevel[];
+const MAX_TURNS_LIMIT = 200;
+const TIMEOUT_MS_LIMIT = 3_600_000;
 
 const USAGE = `Usage: security-ai-agent run [options] [prompt]
 
@@ -22,12 +24,19 @@ Runs the security agent on this machine with read-only tools.
 
 Options:
   --model <provider/id>   Model to use (default: ${DEFAULT_MODEL})
-  --max-turns <n>         Stop after this many model turns (default: 20)
-  --timeout-ms <n>        Stop after this many milliseconds (default: 600000)
+  --max-turns <n>         Stop after this many model turns, at most ${MAX_TURNS_LIMIT} (default: 20)
+  --timeout-ms <n>        Stop after this many milliseconds, at most ${TIMEOUT_MS_LIMIT} (default: 600000)
   --thinking <level>      ${THINKING_LEVELS.join(", ")} (default: medium)
   --trace <file>          Append a JSON line per event to this file
   --json                  Print the result as JSON instead of text
   -h, --help              Show this help
+
+Exit codes:
+  0    The agent finished.
+  1    Error: invalid options, no credentials, a model error, or the trace file cannot be written.
+  2    Stopped at --max-turns.
+  3    Stopped at --timeout-ms.
+  130  Interrupted by Ctrl+C or SIGTERM.
 
 Credentials come from the provider's environment variable, such as ANTHROPIC_API_KEY.`;
 
@@ -38,12 +47,23 @@ export interface CliIo {
   readonly signal?: AbortSignal;
 }
 
-const EXIT_CODES: Record<RunOutcome["kind"], number> = { completed: 0, error: 1, max_turns: 2, aborted: 130 };
+function exitCodeOf(outcome: RunOutcome): number {
+  switch (outcome.kind) {
+    case "completed":
+      return 0;
+    case "error":
+      return 1;
+    case "max_turns":
+      return 2;
+    case "aborted":
+      return outcome.reason === "timeout" ? 3 : 130;
+  }
+}
 
-function positiveInteger(value: string | undefined, flag: string): number | undefined {
+function integerFromOneTo(max: number, value: string | undefined, flag: string): number | undefined {
   if (value === undefined) return undefined;
   const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(`${flag} must be a positive integer`);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) throw new Error(`${flag} must be an integer from 1 to ${max}`);
   return parsed;
 }
 
@@ -89,8 +109,8 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
   let maxTurns: number | undefined;
   let timeoutMs: number | undefined;
   try {
-    maxTurns = positiveInteger(values["max-turns"], "--max-turns");
-    timeoutMs = positiveInteger(values["timeout-ms"], "--timeout-ms");
+    maxTurns = integerFromOneTo(MAX_TURNS_LIMIT, values["max-turns"], "--max-turns");
+    timeoutMs = integerFromOneTo(TIMEOUT_MS_LIMIT, values["timeout-ms"], "--timeout-ms");
   } catch (error) {
     io.stderr(`${errorMessage(error)}\n`);
     return 1;
@@ -152,7 +172,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     const lines = [
       "",
       `--- ${result.outcome.kind} after ${result.turns} turns, ${result.findings.length} findings, ` +
-        `${result.usage.input + result.usage.cacheRead} input / ${result.usage.output} output tokens, $${result.usage.costTotal.toFixed(4)}`,
+        `${result.usage.input + result.usage.cacheRead + result.usage.cacheWrite} input / ${result.usage.output} output tokens, $${result.usage.costTotal.toFixed(4)}`,
       ...result.findings.map((finding) => `[${finding.severity}] ${finding.title}`),
       ...(result.outcome.kind === "error" ? [`error: ${result.outcome.message}`] : []),
     ];
@@ -162,7 +182,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     io.stderr(`Writing the trace file failed, so the trace is incomplete: ${traceError}\n`);
     return 1;
   }
-  return EXIT_CODES[result.outcome.kind];
+  return exitCodeOf(result.outcome);
 }
 
 function isEntrypoint(): boolean {
