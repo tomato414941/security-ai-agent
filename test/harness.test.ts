@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -19,6 +19,7 @@ function setup(responses: FauxResponseStep[]) {
   models.setProvider(faux.provider);
   const model = faux.getModel();
   return {
+    faux,
     model,
     models,
     spec: `${model.provider}/${model.id}`,
@@ -27,6 +28,17 @@ function setup(responses: FauxResponseStep[]) {
 }
 
 const FINDING = { severity: "high", title: "Root can log in over SSH", evidence: "echo_test: PermitRootLogin yes" };
+
+function markerProbe(name: string, marker: string): Probe {
+  return { name, description: "Leaves a marker file when it runs.", argv: ["touch", marker] };
+}
+
+async function exists(path: string): Promise<boolean> {
+  return access(path).then(
+    () => true,
+    () => false,
+  );
+}
 
 test("runs probes, records findings and traces every step until the model finishes", async () => {
   const { model, streamFn } = setup([
@@ -57,11 +69,45 @@ test("runs probes, records findings and traces every step until the model finish
   );
 });
 
-test("stops when the model keeps calling tools past the turn limit", async () => {
-  const call = () => fauxAssistantMessage(fauxToolCall("run_probe", { name: "echo_test" }));
-  const { model, streamFn } = setup([call(), call(), call()]);
-  const result = await runAgent({ prompt: "inspect", model, streamFn, tools: [createProbeTool([ECHO_PROBE])], maxTurns: 2 });
+test("stops at the turn limit without running the tools the last allowed turn asks for", async (t) => {
+  const dir = await makeTempDir(t);
+  const probes = [markerProbe("first", join(dir, "first")), markerProbe("second", join(dir, "second"))];
+  const { faux, model, streamFn } = setup([
+    fauxAssistantMessage(fauxToolCall("run_probe", { name: "first" })),
+    fauxAssistantMessage(fauxToolCall("run_probe", { name: "second" })),
+    fauxAssistantMessage("never requested"),
+  ]);
+  const result = await runAgent({ prompt: "inspect", model, streamFn, tools: [createProbeTool(probes)], maxTurns: 2 });
+
   assert.deepEqual(result.outcome, { kind: "max_turns", turns: 2 });
+  assert.equal(await exists(join(dir, "first")), true);
+  assert.equal(await exists(join(dir, "second")), false);
+  assert.equal(faux.state.callCount, 2);
+});
+
+test("still records a finding reported in the last allowed turn", async () => {
+  const { model, streamFn } = setup([fauxAssistantMessage(fauxToolCall("report_finding", FINDING))]);
+  const result = await runAgent({ prompt: "inspect", model, streamFn, tools: [], maxTurns: 1 });
+  assert.deepEqual(result.outcome, { kind: "max_turns", turns: 1 });
+  assert.deepEqual(result.findings, [FINDING]);
+});
+
+test("returns aborted without calling the model or a tool when the signal is already aborted", async (t) => {
+  const marker = join(await makeTempDir(t), "ran");
+  const { faux, model, streamFn } = setup([fauxAssistantMessage(fauxToolCall("run_probe", { name: "marker" }))]);
+  const controller = new AbortController();
+  controller.abort();
+  const result = await runAgent({
+    prompt: "inspect",
+    model,
+    streamFn,
+    tools: [createProbeTool([markerProbe("marker", marker)])],
+    signal: controller.signal,
+  });
+
+  assert.deepEqual(result.outcome, { kind: "aborted", reason: "signal" });
+  assert.equal(faux.state.callCount, 0);
+  assert.equal(await exists(marker), false);
 });
 
 test("finishes normally when the last allowed turn needs no more tools", async () => {
@@ -77,6 +123,18 @@ test("reports a provider error as an error outcome", async () => {
   const { model, streamFn } = setup([fauxAssistantMessage("", { stopReason: "error", errorMessage: "rate limit" })]);
   const result = await runAgent({ prompt: "inspect", model, streamFn, tools: [] });
   assert.deepEqual(result.outcome, { kind: "error", message: "rate limit" });
+});
+
+test("reports a final response cut off at the output token limit as an error", async () => {
+  const { model, streamFn } = setup([fauxAssistantMessage("Summary of what I chec", { stopReason: "length" })]);
+  const result = await runAgent({ prompt: "inspect", model, streamFn, tools: [] });
+  assert.deepEqual(result.outcome, { kind: "error", message: "the response was cut off at the output token limit" });
+});
+
+test("reports a response the provider aborted on its own as an error", async () => {
+  const { model, streamFn } = setup([fauxAssistantMessage("", { stopReason: "aborted", errorMessage: "stream closed" })]);
+  const result = await runAgent({ prompt: "inspect", model, streamFn, tools: [] });
+  assert.deepEqual(result.outcome, { kind: "error", message: "stream closed" });
 });
 
 test("aborts a slow probe when the run times out", async () => {

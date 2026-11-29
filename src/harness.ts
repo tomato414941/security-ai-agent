@@ -110,6 +110,10 @@ export async function runAgent(options: RunAgentOptions): Promise<RunResult> {
       thinkingLevel: options.thinkingLevel ?? "medium",
       tools,
     },
+    beforeToolCall: async ({ toolCall }) =>
+      turns + 1 >= maxTurns && toolCall.name !== reportFinding.name
+        ? { block: true, reason: `The turn limit of ${maxTurns} is reached, so this tool was not run.` }
+        : undefined,
     finishTurn: (turn) => {
       turns += 1;
       const wantsMore = turn.message.role === "assistant" && turn.message.content.some((block) => block.type === "toolCall");
@@ -151,6 +155,15 @@ export async function runAgent(options: RunAgentOptions): Promise<RunResult> {
     }
   });
 
+  const finish = (outcome: RunOutcome): RunResult => {
+    const usage = totalUsage(assistantMessages);
+    emit({ kind: "run_end", outcome, turns, usage });
+    return { runId, outcome, turns, findings, usage };
+  };
+
+  emit({ kind: "run_start", provider: model.provider, modelId: model.id, prompt, tools: tools.map((tool) => tool.name) });
+  if (options.signal?.aborted) return finish({ kind: "aborted", reason: "signal" });
+
   const timer = setTimeout(() => {
     abortReason = "timeout";
     agent.abort();
@@ -160,8 +173,6 @@ export async function runAgent(options: RunAgentOptions): Promise<RunResult> {
     agent.abort();
   };
   options.signal?.addEventListener("abort", onAbort, { once: true });
-
-  emit({ kind: "run_start", provider: model.provider, modelId: model.id, prompt, tools: tools.map((tool) => tool.name) });
   try {
     await agent.prompt(prompt);
     await agent.waitForIdle();
@@ -170,15 +181,31 @@ export async function runAgent(options: RunAgentOptions): Promise<RunResult> {
     options.signal?.removeEventListener("abort", onAbort);
   }
 
-  const last = assistantMessages.at(-1);
-  const outcome: RunOutcome = abortReason
-    ? { kind: "aborted", reason: abortReason }
-    : stoppedAtLimit
-      ? { kind: "max_turns", turns }
-      : last?.stopReason === "error" || last === undefined
-        ? { kind: "error", message: last?.errorMessage ?? agent.state.errorMessage ?? "the model returned no response" }
-        : { kind: "completed", finalText: textOf(last) };
-  const usage = assistantMessages.reduce<RunUsage>(
+  if (abortReason) return finish({ kind: "aborted", reason: abortReason });
+  if (stoppedAtLimit) return finish({ kind: "max_turns", turns });
+  return finish(outcomeOfFinalMessage(assistantMessages.at(-1), agent.state.errorMessage));
+}
+
+function outcomeOfFinalMessage(last: AssistantMessage | undefined, agentError: string | undefined): RunOutcome {
+  if (last === undefined) return { kind: "error", message: agentError ?? "the model returned no response" };
+  switch (last.stopReason) {
+    case "stop":
+      return { kind: "completed", finalText: textOf(last) };
+    case "length":
+      return { kind: "error", message: "the response was cut off at the output token limit" };
+    case "aborted":
+      return { kind: "error", message: last.errorMessage ?? "the model provider aborted the response" };
+    case "error":
+      return { kind: "error", message: last.errorMessage ?? agentError ?? "the model returned an error" };
+    case "toolUse":
+    case "pending":
+    case "deferred":
+      return { kind: "error", message: `the run ended on an unexpected stop reason: ${last.stopReason}` };
+  }
+}
+
+function totalUsage(messages: readonly AssistantMessage[]): RunUsage {
+  return messages.reduce<RunUsage>(
     (sum, message) => ({
       input: sum.input + message.usage.input,
       output: sum.output + message.usage.output,
@@ -188,6 +215,4 @@ export async function runAgent(options: RunAgentOptions): Promise<RunResult> {
     }),
     { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costTotal: 0 },
   );
-  emit({ kind: "run_end", outcome, turns, usage });
-  return { runId, outcome, turns, findings, usage };
 }
