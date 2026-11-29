@@ -121,7 +121,7 @@ export function createReadFileTool(options: ReadFileToolOptions = {}) {
     startLine: opt(int({ description: "First line to return, starting at 1.", minimum: 1 })),
     maxLines: opt(int({ description: "Number of lines to return.", minimum: 1, maximum: 500 })),
   });
-  const notRegularFile = text("Only regular files are read.", true);
+  const notRegularFile = () => text("Only regular files are read.", true);
   const tool: AgentTool<typeof parameters, undefined> = {
     name: "read_file",
     label: "Read file",
@@ -143,12 +143,12 @@ export function createReadFileTool(options: ReadFileToolOptions = {}) {
       if (isCredentialFileName(basename(resolved))) return text("This file may hold credentials and is not read.", true);
       let head: FileHead | undefined;
       try {
-        if (!(await stat(resolved)).isFile()) return notRegularFile;
+        if (!(await stat(resolved)).isFile()) return notRegularFile();
         head = await readRegularFileHead(resolved, READ_LIMIT_BYTES);
       } catch (error) {
         return text(`Cannot read the file: ${errorMessage(error)}`, true);
       }
-      if (head === undefined) return notRegularFile;
+      if (head === undefined) return notRegularFile();
       const start = (params.startLine ?? 1) - 1;
       const lines = redactSecrets(head.bytes.toString("utf8")).split("\n").slice(start, start + (params.maxLines ?? 500));
       const selected = Buffer.from(lines.join("\n"), "utf8");
